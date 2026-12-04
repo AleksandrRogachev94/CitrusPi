@@ -22,7 +22,15 @@ mqtt: null
 # Env overrides when mqtt is configured: CITRUSPI_MQTT_HOST, CITRUSPI_MQTT_USERNAME,
 # CITRUSPI_MQTT_PASSWORD, CITRUSPI_MQTT_BASE_URL. See docs/home-assistant.md.
 
-# BME280 I2C address (0x76 or 0x77)
+# Canopy temperature/humidity sensor on I2C bus 1: "sht4x" (SHT40/41/45) or "bme280".
+# SHT4x has no pressure channel, so pressure stays empty. Power it from 3.3 V only.
+canopy_sensor: sht4x
+sht4x_address: 0x44        # 0x44 for most boards; SHT4x "B" variants use 0x45
+# Above 95% RH, pulse the SHT4x heater (200 mW, 1 s) at most every 10 minutes to
+# clear condensation and humidity creep. Needs poll_interval_sec >= 30.
+sht4x_heater: true
+
+# BME280 I2C address (0x76 or 0x77), used when canopy_sensor is bme280
 bme280_address: 0x76
 
 # DS18B20 1-Wire devices directory (default: /sys/bus/w1/devices)

@@ -119,6 +119,9 @@ class PlugConfig:
 class Config:
     # ── Sensor polling ────────────────────────────────────────────────
     poll_interval_sec: int = 60  # 1 min default for high resolution
+    canopy_sensor: str = "sht4x"  # "sht4x" (SHT40/41/45) or "bme280"
+    sht4x_address: int = 0x44
+    sht4x_heater: bool = True  # periodic heater pulses near 100 % RH
     bme280_address: int = 0x76
     w1_devices_dir: Path = Path("/sys/bus/w1/devices")
     mock_sensors: bool = False  # explicitly enabled for local development
@@ -195,6 +198,10 @@ class Config:
             ):
                 upper_bound = f" and <= {maximum}" if maximum is not None else ""
                 raise ValueError(f"{name} must be an integer >= {minimum}{upper_bound}")
+        if self.canopy_sensor not in ("sht4x", "bme280"):
+            raise ValueError("canopy_sensor must be 'sht4x' or 'bme280'")
+        if type(self.sht4x_heater) is not bool:
+            raise ValueError("sht4x_heater must be true or false")
         thresholds = (self.temp_min_crit_f, self.temp_min_warn_f, self.temp_max_crit_f)
         if any(
             type(value) not in (int, float) or not math.isfinite(value)

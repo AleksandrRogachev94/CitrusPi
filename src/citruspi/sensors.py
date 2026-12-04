@@ -1,4 +1,4 @@
-"""Sensor hub — reads BME280 + DS18B20 root-zone temperature probe.
+"""Sensor hub — reads the canopy sensor (SHT4x or BME280) + DS18B20 root-zone probe.
 
 When mock_sensors is enabled in Config, realistic mock data is generated
 for local UI development. Real mode strictly queries physical hardware.
@@ -189,11 +189,82 @@ class _BME280:
             humidity *= 1.0 - c["H1"] * humidity / 524288.0
             humidity = max(0.0, min(humidity, 100.0))
 
+        # A wet or half-connected chip can pass init and still return garbage
+        # (seen 2026-11-28: 188.33 °C, 900 hPa). Reject values outside the
+        # BME280's operating range rather than storing them.
+        if not -40.0 <= temp_c <= 85.0 or not 300.0 <= pressure <= 1100.0:
+            raise ValueError(
+                f"BME280 returned implausible data ({temp_c:.2f} °C, {pressure:.2f} hPa)"
+            )
+
         return {
             "temp_c": round(temp_c, 2),
             "pressure": round(pressure, 2),
             "humidity": round(humidity, 2),
         }
+
+
+class _SHT4x:
+    """Minimal Sensirion SHT40/SHT41/SHT45 driver (smbus2). No pressure channel.
+
+    Commands and conversions follow the SHT4x datasheet: each read returns
+    temperature then humidity, each a 16-bit word followed by a CRC-8.
+    """
+
+    _CMD_MEASURE_HIGH = 0xFD  # high repeatability, max 8.3 ms
+    _CMD_READ_SERIAL = 0x89
+    _CMD_SOFT_RESET = 0x94
+    _CMD_HEATER_200MW_1S = 0x39  # heats 1 s, then measures; auto-off
+
+    def __init__(self, bus: Any, address: int) -> None:
+        self._bus = bus
+        self._addr = address
+        self._bus.write_byte(self._addr, self._CMD_SOFT_RESET)
+        time.sleep(0.002)  # soft reset takes max 1 ms
+        high, low = self._command(self._CMD_READ_SERIAL, 0.01)
+        self.serial = (high << 16) | low
+
+    @staticmethod
+    def _crc8(data: list[int]) -> int:
+        crc = 0xFF
+        for byte in data:
+            crc ^= byte
+            for _ in range(8):
+                crc = ((crc << 1) ^ 0x31) & 0xFF if crc & 0x80 else (crc << 1) & 0xFF
+        return crc
+
+    def _command(self, cmd: int, wait_sec: float) -> tuple[int, int]:
+        """Send a command, wait for it to finish, and return its two CRC-checked words."""
+        from smbus2 import i2c_msg  # type: ignore[import-untyped]
+
+        self._bus.write_byte(self._addr, cmd)
+        time.sleep(wait_sec)
+        msg = i2c_msg.read(self._addr, 6)
+        self._bus.i2c_rdwr(msg)
+        data = list(bytes(msg))
+        words: list[int] = []
+        for i in (0, 3):
+            if self._crc8(data[i : i + 2]) != data[i + 2]:
+                raise ValueError(f"SHT4x CRC mismatch on command 0x{cmd:02X}: {data}")
+            words.append((data[i] << 8) | data[i + 1])
+        return words[0], words[1]
+
+    def read(self) -> dict[str, float]:
+        raw_t, raw_rh = self._command(self._CMD_MEASURE_HIGH, 0.01)
+        temp_c = -45.0 + 175.0 * raw_t / 65535.0
+        humidity = -6.0 + 125.0 * raw_rh / 65535.0
+        return {
+            "temp_c": round(temp_c, 2),
+            # The formula can exceed 0-100 %; the datasheet advises cropping.
+            "humidity": round(max(0.0, min(humidity, 100.0)), 2),
+        }
+
+    def heat(self) -> None:
+        """Run one 200 mW, 1 s heater pulse to drive off condensation and RH creep.
+
+        The measurement taken at the end of the pulse is hot and is discarded.
+        """
+        self._command(self._CMD_HEATER_200MW_1S, 1.2)
 
 
 class _DS18B20:
@@ -258,16 +329,27 @@ class _DS18B20:
 # ── Public interface ─────────────────────────────────────────────────────────
 
 
+# Heater policy for the SHT4x. At saturation a water film can make the sensor stop
+# responding to RH changes, and >80 % RH for days offsets RH upward (creep). The
+# datasheet suggests periodic heater pulses for both; its duty-cycle limit is 10 %.
+# One 1 s pulse per 10 min is ~0.2 %. A pulse is sent right after a reading, so the
+# sensor has a full poll interval to cool before the next one.
+_HEATER_RH_THRESHOLD = 95.0
+_HEATER_INTERVAL_SEC = 600.0
+_HEATER_MIN_POLL_SEC = 30
+
+
 class SensorHub:
     """Unified interface — real hardware on Pi, mock data only when explicitly enabled."""
 
     def __init__(self, config: Config) -> None:
         self.config = config
         self._mock: _MockSensors | None = None
-        self._bme: _BME280 | None = None
+        self._canopy: _SHT4x | _BME280 | None = None
         self._ds18b20: _DS18B20 | None = None
         self._bus: Any = None
-        self._last_bme_init_attempt: float = 0.0
+        self._last_canopy_init_attempt: float = 0.0
+        self._last_heater_pulse: float | None = None
         self._lock = threading.Lock()
 
         if config.mock_sensors:
@@ -276,7 +358,7 @@ class SensorHub:
             return
 
         # STRICT MOCK RULE: When config.mock_sensors is False, NEVER fall back to mock data.
-        self._try_init_bme()
+        self._try_init_canopy()
 
         # Initialize DS18B20 1-Wire temperature probe
         try:
@@ -285,12 +367,12 @@ class SensorHub:
         except Exception as exc:
             logger.warning("DS18B20 unavailable (%s)", exc)
 
-    def _try_init_bme(self) -> None:
-        """Attempt to initialize or re-initialize BME280 on I2C bus."""
+    def _try_init_canopy(self) -> None:
+        """Attempt to initialize or re-initialize the canopy sensor on I2C bus 1."""
         now = time.time()
-        if self._last_bme_init_attempt > 0 and (now - self._last_bme_init_attempt) < 30.0:
+        if self._last_canopy_init_attempt > 0 and (now - self._last_canopy_init_attempt) < 30.0:
             return
-        self._last_bme_init_attempt = now
+        self._last_canopy_init_attempt = now
 
         if self._bus is None:
             try:
@@ -302,12 +384,58 @@ class SensorHub:
                 self._bus = None
                 return
 
+        if self.config.canopy_sensor == "sht4x":
+            try:
+                sht = _SHT4x(self._bus, self.config.sht4x_address)
+                self._canopy = sht
+                logger.info(
+                    "SHT4x initialised at 0x%02X (serial %08X)",
+                    self.config.sht4x_address,
+                    sht.serial,
+                )
+            except Exception as exc:
+                logger.warning("SHT4x unavailable (%s)", exc)
+                self._canopy = None
+        else:
+            try:
+                self._canopy = _BME280(self._bus, self.config.bme280_address)
+                logger.info("BME280 initialised at 0x%02X", self.config.bme280_address)
+            except Exception as exc:
+                logger.warning("BME280 unavailable (%s)", exc)
+                self._canopy = None
+
+    def _reset_canopy(self) -> None:
+        """Drop the driver and close the bus so the next read re-initialises both."""
+        self._canopy = None
+        if self._bus is not None:
+            with contextlib.suppress(Exception):
+                self._bus.close()
+            self._bus = None
+
+    def _maybe_heat(self, humidity: float | None) -> None:
+        """Pulse the SHT4x heater when the tent is near saturation, at most every 10 min."""
+        sht = self._canopy
+        if (
+            not isinstance(sht, _SHT4x)
+            or not self.config.sht4x_heater
+            or humidity is None
+            or humidity < _HEATER_RH_THRESHOLD
+            or self.config.poll_interval_sec < _HEATER_MIN_POLL_SEC
+        ):
+            return
+        now = time.monotonic()
+        if (
+            self._last_heater_pulse is not None
+            and now - self._last_heater_pulse < _HEATER_INTERVAL_SEC
+        ):
+            return
+        self._last_heater_pulse = now
         try:
-            self._bme = _BME280(self._bus, self.config.bme280_address)
-            logger.info("BME280 initialised at 0x%02X", self.config.bme280_address)
-        except Exception as exc:
-            logger.warning("BME280 unavailable (%s)", exc)
-            self._bme = None
+            sht.heat()
+            logger.info("SHT4x heater pulse at %.1f%% RH", humidity)
+        except Exception:
+            logger.exception("SHT4x heater pulse failed")
+            self._reset_canopy()
 
     @property
     def is_mock(self) -> bool:
@@ -330,23 +458,21 @@ class SensorHub:
             pressure: float | None = None
             root_temp_c: float | None = None
 
-            # Self-healing retry if BME280 was not ready at boot or had a bus glitch
-            if self._bme is None:
-                self._try_init_bme()
+            # Self-healing retry if the sensor was not ready at boot or had a bus glitch
+            if self._canopy is None:
+                self._try_init_canopy()
 
-            if self._bme:
+            if self._canopy:
                 try:
-                    bme_data = self._bme.read()
-                    temp_c = bme_data.get("temp_c")
-                    humidity = bme_data.get("humidity")
-                    pressure = bme_data.get("pressure")
+                    canopy = self._canopy.read()
+                    temp_c = canopy.get("temp_c")
+                    humidity = canopy.get("humidity")
+                    pressure = canopy.get("pressure")  # BME280 only
                 except Exception:
-                    logger.exception("BME280 read error")
-                    self._bme = None
-                    if self._bus is not None:
-                        with contextlib.suppress(Exception):
-                            self._bus.close()
-                        self._bus = None
+                    logger.exception("Canopy sensor read error")
+                    self._reset_canopy()
+                else:
+                    self._maybe_heat(humidity)
 
             if self._ds18b20:
                 try:

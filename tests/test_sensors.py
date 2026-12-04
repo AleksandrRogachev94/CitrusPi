@@ -1,7 +1,9 @@
 """Tests for sensor hub, DS18B20 1-Wire probe, and strict mock mode."""
 
+import ctypes
 import struct
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -178,18 +180,18 @@ def test_sensorhub_real_mode_reads_w1_probe(tmp_path: Path) -> None:
     reading = hub.read()
     assert reading.root_temp_c == 16.5
     assert reading.root_temp_f == 61.7
-    # I2C BME280 remains None without throwing or falling back to mock
+    # I2C canopy sensor remains None without throwing or falling back to mock
     assert reading.temp_c is None
 
 
 def test_sensorhub_bme_lazy_reinit(tmp_path: Path) -> None:
-    """If BME280 fails at boot, read() retries after cooldown."""
-    cfg = Config(mock_sensors=False, w1_devices_dir=tmp_path)
+    """If the canopy sensor fails at boot, read() retries after cooldown."""
+    cfg = Config(mock_sensors=False, w1_devices_dir=tmp_path, canopy_sensor="bme280")
     hub = SensorHub(cfg)
-    assert hub._bme is None
+    assert hub._canopy is None
 
     # Artificially expire cooldown
-    hub._last_bme_init_attempt = 0.0
+    hub._last_canopy_init_attempt = 0.0
 
     # Mock BME driver on hub to test recovery
     class FakeBME:
@@ -197,7 +199,7 @@ def test_sensorhub_bme_lazy_reinit(tmp_path: Path) -> None:
             return {"temp_c": 19.5, "humidity": 50.0, "pressure": 1012.0}
 
     # Simulate lazy recovery succeeding
-    hub._bme = FakeBME()  # type: ignore[assignment]
+    hub._canopy = FakeBME()  # type: ignore[assignment]
     reading = hub.read()
     assert reading.temp_c == 19.5
     assert reading.humidity == 50.0
@@ -337,6 +339,17 @@ def test_bme280_rejects_reset_measurements(channel: str, conversion_clock: None)
         bme.read()
 
 
+def test_bme280_rejects_implausible_data(conversion_clock: None) -> None:
+    """A wet chip once passed init and returned 188 C; that must not be stored."""
+    from citruspi.sensors import _BME280
+
+    bus = _ConversionBus()
+    bus.raw_temperature = 0xFFFF0
+    bme = _BME280(bus, 0x76)
+    with pytest.raises(ValueError, match="implausible"):
+        bme.read()
+
+
 def test_bme280_rejects_bmp280_before_configuration(conversion_clock: None) -> None:
     from citruspi.sensors import _BME280
 
@@ -358,13 +371,157 @@ def test_sensorhub_bme_read_error_closes_bus(tmp_path: Path) -> None:
     mock_bme.read.side_effect = OSError("I2C read failure")
 
     hub._bus = mock_bus
-    hub._bme = mock_bme
+    hub._canopy = mock_bme
 
     reading = hub.read()
     assert reading.temp_c is None
-    assert hub._bme is None
+    assert hub._canopy is None
     assert hub._bus is None
     mock_bus.close.assert_called_once()
 
 
+# ── SHT4x driver and heater policy ────────────────────────────────────────────
 
+
+class _FakeSHTBus:
+    """Answers SHT4x commands with CRC-protected words, as the chip does."""
+
+    def __init__(self) -> None:
+        self.commands: list[int] = []
+        self.t_raw = 0x6666  # 25.00 °C
+        self.rh_raw = 0x8000  # 56.50 %RH
+        self.corrupt = False
+        self.closed = False
+
+    def write_byte(self, addr: int, cmd: int) -> None:
+        assert addr == 0x44
+        self.commands.append(cmd)
+
+    def i2c_rdwr(self, *msgs: Any) -> None:
+        from citruspi.sensors import _SHT4x
+
+        cmd = self.commands[-1]
+        if cmd == 0x89:
+            words = (0x1234, 0x5678)
+        elif cmd == 0x39:
+            words = (0xA000, 0x1000)  # hot, dry reading at the end of a pulse
+        else:
+            words = (self.t_raw, self.rh_raw)
+        data: list[int] = []
+        for word in words:
+            pair = [word >> 8, word & 0xFF]
+            data += [*pair, _SHT4x._crc8(pair)]
+        if self.corrupt:
+            data[5] ^= 0x01
+        ctypes.memmove(msgs[0].buf, bytes(data), len(data))
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_sht4x_crc_matches_datasheet_example() -> None:
+    from citruspi.sensors import _SHT4x
+
+    assert _SHT4x._crc8([0xBE, 0xEF]) == 0x92
+
+
+def test_sht4x_resets_reads_serial_and_converts(conversion_clock: None) -> None:
+    from citruspi.sensors import _SHT4x
+
+    bus = _FakeSHTBus()
+    sht = _SHT4x(bus, 0x44)
+    assert bus.commands == [0x94, 0x89]
+    assert sht.serial == 0x12345678
+    assert sht.read() == {"temp_c": 25.0, "humidity": 56.5}
+    assert bus.commands[-1] == 0xFD
+
+
+@pytest.mark.parametrize(("rh_raw", "expected"), [(0xFFFF, 100.0), (0x0000, 0.0)])
+def test_sht4x_crops_humidity(rh_raw: int, expected: float, conversion_clock: None) -> None:
+    from citruspi.sensors import _SHT4x
+
+    bus = _FakeSHTBus()
+    sht = _SHT4x(bus, 0x44)
+    bus.rh_raw = rh_raw
+    assert sht.read()["humidity"] == expected
+
+
+def test_sht4x_rejects_bad_crc(conversion_clock: None) -> None:
+    from citruspi.sensors import _SHT4x
+
+    bus = _FakeSHTBus()
+    sht = _SHT4x(bus, 0x44)
+    bus.corrupt = True
+    with pytest.raises(ValueError, match="CRC mismatch"):
+        sht.read()
+
+
+def _sht_hub(tmp_path: Path, bus: _FakeSHTBus, **overrides: Any) -> SensorHub:
+    hub = SensorHub(Config(mock_sensors=False, w1_devices_dir=tmp_path, **overrides))
+    hub._bus = bus
+    hub._last_canopy_init_attempt = 0.0
+    return hub
+
+
+def test_sensorhub_initialises_sht4x_without_pressure(
+    tmp_path: Path, conversion_clock: None
+) -> None:
+    bus = _FakeSHTBus()
+    hub = _sht_hub(tmp_path, bus)
+    reading = hub.read()
+    assert reading.temp_c == 25.0
+    assert reading.humidity == 56.5
+    assert reading.pressure is None
+    assert reading.vpd_kpa is not None
+    assert 0x39 not in bus.commands  # no heater below the RH threshold
+
+
+def test_sensorhub_heater_pulses_near_saturation_at_most_every_10_min(
+    tmp_path: Path, conversion_clock: None
+) -> None:
+    import time
+
+    bus = _FakeSHTBus()
+    bus.rh_raw = 0xFFFF  # 100 %RH
+    hub = _sht_hub(tmp_path, bus)
+
+    first = hub.read()
+    assert first.humidity == 100.0  # the hot pulse reading is never returned
+    assert first.temp_c == 25.0
+    assert bus.commands.count(0x39) == 1
+    assert bus.commands[-1] == 0x39  # the pulse follows the reading
+
+    time.sleep(60)
+    hub.read()
+    assert bus.commands.count(0x39) == 1
+
+    time.sleep(600)
+    hub.read()
+    assert bus.commands.count(0x39) == 2
+
+
+@pytest.mark.parametrize("overrides", [{"sht4x_heater": False}, {"poll_interval_sec": 10}])
+def test_sensorhub_heater_can_be_disabled(
+    overrides: dict[str, Any], tmp_path: Path, conversion_clock: None
+) -> None:
+    bus = _FakeSHTBus()
+    bus.rh_raw = 0xFFFF
+    hub = _sht_hub(tmp_path, bus, **overrides)
+    hub.read()
+    assert 0x39 not in bus.commands
+
+
+def test_sensorhub_sht4x_read_error_reinitialises(tmp_path: Path, conversion_clock: None) -> None:
+    bus = _FakeSHTBus()
+    hub = _sht_hub(tmp_path, bus)
+    hub.read()
+    bus.corrupt = True
+    reading = hub.read()
+    assert reading.temp_c is None
+    assert hub._canopy is None
+    assert bus.closed
+
+
+def test_config_rejects_unknown_canopy_sensor() -> None:
+    with pytest.raises(ValueError, match="canopy_sensor"):
+        Config(canopy_sensor="dht22")

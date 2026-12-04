@@ -52,7 +52,7 @@ Done. Open **http://citruspi.local** in your browser (no port needed).
 
 The recommended workflow is **writing code on your Mac and running everything live on the Raspberry Pi**:
 
-1. **Hardware Parity:** The Pi physically hosts the I2C bus (`0x76` BME280), 1-Wire bus (DS18B20 probe on GPIO4 with 4.7kΩ pull-up to 3.3V), and USB camera (`/dev/video0`). Testing on the Pi guarantees real-world sensor communication and thermal/timing behavior.
+1. **Hardware Parity:** The Pi physically hosts the I2C bus (`0x44` SHT40 canopy sensor, 3.3 V), 1-Wire bus (DS18B20 probe on GPIO4 with 4.7kΩ pull-up to 3.3V), and USB camera (`/dev/video0`). Testing on the Pi guarantees real-world sensor communication and thermal/timing behavior.
 2. **Zero Mac Clutter:** No need to install OpenCV, system packages, or manage Python 3.11 virtualenvs on your Mac.
 3. **Seamless Deployment:** A single SSH command pulls your changes and restarts the systemd service.
 
@@ -295,7 +295,7 @@ node --test tests/test_plugs.cjs      # Equipment cards and power history behavi
 # View live logs
 sudo journalctl -u citruspi -f
 
-# Verify I2C sensors (0x76 = BME280)
+# Verify I2C sensors (0x44 = SHT4x, 0x76 = BME280)
 sudo i2cdetect -y 1
 
 # Verify 1-Wire DS18B20 probe
